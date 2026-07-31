@@ -1,0 +1,112 @@
+name: WRF data download test
+
+on:
+  push:
+    branches:
+      - test/wrf-data-download-20260801
+    paths:
+      - scripts/test_wrf_data_downloads.py
+      - .github/workflows/wrf-data-download-test.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  download-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out test branch
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install validation tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libeccodes-tools netcdf-bin
+          python -m pip install --upgrade pip
+          python -m pip install \
+            requests \
+            numpy \
+            xarray \
+            'zarr<3' \
+            gcsfs \
+            netCDF4
+
+      - name: Download real GFS, FNL and ERA5 data
+        id: download
+        continue-on-error: true
+        run: python scripts/test_wrf_data_downloads.py
+
+      - name: List downloaded files
+        if: always()
+        run: |
+          find download-test-artifacts -maxdepth 1 -type f -printf '%f\t%s bytes\n' | sort || true
+          sha256sum download-test-artifacts/* 2>/dev/null || true
+
+      - name: Read GRIB files with ecCodes
+        if: always()
+        run: |
+          shopt -s nullglob
+          for file in download-test-artifacts/*.grib2; do
+            echo "===== $file ====="
+            grib_count "$file"
+            grib_ls -p shortName,typeOfLevel,level,dataDate,dataTime,validityDate,validityTime "$file" | head -n 30
+          done
+
+      - name: Read ERA5 NetCDF
+        if: always()
+        run: |
+          if [ -f download-test-artifacts/era5_arco_nanjing_20210607_00.nc ]; then
+            ncdump -h download-test-artifacts/era5_arco_nanjing_20210607_00.nc
+            python - <<'PY'
+          import xarray as xr
+          path = 'download-test-artifacts/era5_arco_nanjing_20210607_00.nc'
+          ds = xr.open_dataset(path)
+          print(ds)
+          print(ds['2m_temperature'].values)
+          PY
+          fi
+
+      - name: Write job summary
+        if: always()
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          report = Path('download-test-artifacts/download-test-report.json')
+          with Path(__import__('os').environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8') as out:
+              out.write('# WRF meteorological data download test\n\n')
+              if not report.exists():
+                  out.write('The test did not produce a report.\n')
+              else:
+                  rows = json.loads(report.read_text(encoding='utf-8'))
+                  out.write('| Dataset | Result | Bytes | SHA-256 | Details |\n')
+                  out.write('|---|---:|---:|---|---|\n')
+                  for row in rows:
+                      result = 'PASS' if row['success'] else 'FAIL'
+                      digest = (row.get('sha256') or '')[:16]
+                      details = (row.get('details') or '').replace('|', '\\|').replace('\n', ' ')
+                      out.write(f"| {row['dataset']} | {result} | {row.get('bytes') or ''} | `{digest}` | {details} |\n")
+          PY
+
+      - name: Upload downloaded files and report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wrf-data-download-test
+          path: download-test-artifacts/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Fail when any download failed
+        if: steps.download.outcome != 'success'
+        run: exit 1
