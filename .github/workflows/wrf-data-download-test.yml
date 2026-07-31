@@ -7,6 +7,12 @@ on:
     paths:
       - scripts/test_wrf_data_downloads.py
       - .github/workflows/wrf-data-download-test.yml
+  pull_request:
+    branches:
+      - main
+    paths:
+      - scripts/test_wrf_data_downloads.py
+      - .github/workflows/wrf-data-download-test.yml
   workflow_dispatch:
 
 permissions:
@@ -80,10 +86,11 @@ jobs:
         run: |
           python - <<'PY'
           import json
+          import os
           from pathlib import Path
 
           report = Path('download-test-artifacts/download-test-report.json')
-          with Path(__import__('os').environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8') as out:
+          with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8') as out:
               out.write('# WRF meteorological data download test\n\n')
               if not report.exists():
                   out.write('The test did not produce a report.\n')
