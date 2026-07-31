@@ -2,8 +2,8 @@
 """Real download tests for meteorological datasets commonly used with WRF.
 
 The test is successful only when a data file is written to disk and its
-contents can be inspected.  It intentionally downloads a small GFS subset,
-a complete FNL GRIB2 file, and a small ERA5 subset from the public ARCO store.
+contents can be inspected. It downloads selected complete GFS GRIB messages,
+a complete FNL GRIB2 file, and a small ERA5 numerical subset.
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ import requests
 
 OUT = Path(os.environ.get("WRF_DOWNLOAD_TEST_DIR", "download-test-artifacts"))
 OUT.mkdir(parents=True, exist_ok=True)
+USER_AGENT = "wrf-data-download-test/1.0"
 
 
 @dataclass
@@ -53,10 +54,10 @@ def validate_grib(path: Path, minimum_size: int = 1000) -> tuple[int, str]:
     return size, sha256sum(path)
 
 
-def stream_download(url: str, destination: Path, *, params: dict[str, str] | None = None) -> str:
+def stream_download(url: str, destination: Path) -> str:
     temporary = destination.with_suffix(destination.suffix + ".part")
-    headers = {"User-Agent": "wrf-data-download-test/1.0"}
-    with requests.get(url, params=params, headers=headers, stream=True, timeout=(30, 300)) as response:
+    headers = {"User-Agent": USER_AGENT}
+    with requests.get(url, headers=headers, stream=True, timeout=(30, 300)) as response:
         response.raise_for_status()
         with temporary.open("wb") as output:
             for chunk in response.iter_content(chunk_size=1024 * 1024):
@@ -68,7 +69,7 @@ def stream_download(url: str, destination: Path, *, params: dict[str, str] | Non
 
 
 def candidate_gfs_cycles() -> Iterable[tuple[str, str]]:
-    # Start several hours behind real time so the f000 product has finished publishing.
+    # Start several hours behind real time so the analysis file is fully published.
     current = datetime.now(timezone.utc) - timedelta(hours=8)
     cycle_hour = (current.hour // 6) * 6
     cycle = current.replace(hour=cycle_hour, minute=0, second=0, microsecond=0)
@@ -77,43 +78,102 @@ def candidate_gfs_cycles() -> Iterable[tuple[str, str]]:
         yield item.strftime("%Y%m%d"), item.strftime("%H")
 
 
-def download_gfs_nomads() -> Result:
-    endpoint = "https://nomads.ncep.noaa.gov/cgi-bin/filter_gfs_0p25.pl"
+def download_gfs_aws_ranges() -> Result:
+    """Download complete selected GRIB messages using NOAA's public S3 index."""
+    targets = [
+        ("TMP", "2 m above ground"),
+        ("UGRD", "10 m above ground"),
+        ("VGRD", "10 m above ground"),
+    ]
     errors: list[str] = []
+
     for date, cycle in candidate_gfs_cycles():
-        destination = OUT / f"gfs_{date}_{cycle}_nanjing_subset.grib2"
-        params = {
-            "file": f"gfs.t{cycle}z.pgrb2.0p25.f000",
-            "lev_2_m_above_ground": "on",
-            "lev_10_m_above_ground": "on",
-            "var_TMP": "on",
-            "var_UGRD": "on",
-            "var_VGRD": "on",
-            "subregion": "",
-            "leftlon": "118",
-            "rightlon": "119",
-            "toplat": "33",
-            "bottomlat": "32",
-            "dir": f"/gfs.{date}/{cycle}/atmos",
-        }
+        base = (
+            "https://noaa-gfs-bdp-pds.s3.amazonaws.com/"
+            f"gfs.{date}/{cycle}/atmos/gfs.t{cycle}z.pgrb2.0p25.f000"
+        )
+        destination = OUT / f"gfs_{date}_{cycle}_selected_records.grib2"
         try:
-            source = stream_download(endpoint, destination, params=params)
-            size, digest = validate_grib(destination)
+            index_response = requests.get(
+                base + ".idx",
+                headers={"User-Agent": USER_AGENT},
+                timeout=(30, 120),
+            )
+            index_response.raise_for_status()
+            lines = [line for line in index_response.text.splitlines() if line.strip()]
+            entries: list[tuple[int, str]] = []
+            for line in lines:
+                fields = line.split(":")
+                if len(fields) >= 5 and fields[1].isdigit():
+                    entries.append((int(fields[1]), line))
+            if not entries:
+                raise RuntimeError("GFS index contains no byte offsets")
+
+            selected: list[tuple[int, int, str]] = []
+            for short_name, level in targets:
+                match_index = next(
+                    (
+                        index
+                        for index, (_, line) in enumerate(entries)
+                        if f":{short_name}:" in line and f":{level}:" in line
+                    ),
+                    None,
+                )
+                if match_index is None:
+                    raise RuntimeError(f"record not found in index: {short_name} / {level}")
+                start = entries[match_index][0]
+                if match_index + 1 >= len(entries):
+                    head = requests.head(base, headers={"User-Agent": USER_AGENT}, timeout=(30, 120))
+                    head.raise_for_status()
+                    end = int(head.headers["Content-Length"]) - 1
+                else:
+                    end = entries[match_index + 1][0] - 1
+                selected.append((start, end, f"{short_name}@{level}"))
+
+            temporary = destination.with_suffix(destination.suffix + ".part")
+            with temporary.open("wb") as output:
+                for start, end, label in selected:
+                    response = requests.get(
+                        base,
+                        headers={
+                            "User-Agent": USER_AGENT,
+                            "Range": f"bytes={start}-{end}",
+                        },
+                        timeout=(30, 300),
+                    )
+                    if response.status_code != 206:
+                        raise RuntimeError(
+                            f"range request for {label} returned HTTP {response.status_code}"
+                        )
+                    expected = end - start + 1
+                    if len(response.content) != expected:
+                        raise RuntimeError(
+                            f"range length mismatch for {label}: {len(response.content)} != {expected}"
+                        )
+                    if not response.content.startswith(b"GRIB") or not response.content.endswith(b"7777"):
+                        raise RuntimeError(f"incomplete GRIB message for {label}")
+                    output.write(response.content)
+            temporary.replace(destination)
+            size, digest = validate_grib(destination, minimum_size=100_000)
             return Result(
-                dataset="GFS 0.25 degree / NOMADS subset",
+                dataset="GFS 0.25 degree / NOAA AWS byte ranges",
                 success=True,
                 path=str(destination),
                 bytes=size,
                 sha256=digest,
-                source=source,
-                details=f"cycle={date} {cycle}Z; variables=TMP,UGRD,VGRD; bbox=118-119E,32-33N",
+                source=base,
+                details=(
+                    f"cycle={date} {cycle}Z; complete messages="
+                    + ", ".join(label for _, _, label in selected)
+                ),
             )
-        except Exception as exc:  # try an earlier published cycle
+        except Exception as exc:
             destination.unlink(missing_ok=True)
             destination.with_suffix(destination.suffix + ".part").unlink(missing_ok=True)
             errors.append(f"{date} {cycle}Z: {exc}")
+
     return Result(
-        dataset="GFS 0.25 degree / NOMADS subset",
+        dataset="GFS 0.25 degree / NOAA AWS byte ranges",
         success=False,
         details=" | ".join(errors),
     )
@@ -189,9 +249,12 @@ def download_era5_arco() -> Result:
 
 
 def main() -> int:
-    results = [download_gfs_nomads(), download_fnl(), download_era5_arco()]
+    results = [download_gfs_aws_ranges(), download_fnl(), download_era5_arco()]
     report_path = OUT / "download-test-report.json"
-    report_path.write_text(json.dumps([asdict(item) for item in results], indent=2, ensure_ascii=False), encoding="utf-8")
+    report_path.write_text(
+        json.dumps([asdict(item) for item in results], indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
 
     print("\n=== WRF meteorological data download results ===")
     for item in results:
